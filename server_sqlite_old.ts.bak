@@ -1,0 +1,223 @@
+import express from 'express';
+import { createServer as createViteServer } from 'vite';
+import Database from 'better-sqlite3';
+import path from 'path';
+import { fileURLToPath } from 'url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const db = new Database('school.db');
+
+// --- DATABASE SETUP ---
+db.exec(`
+  CREATE TABLE IF NOT EXISTS users (
+    uid TEXT PRIMARY KEY,
+    email TEXT UNIQUE,
+    displayName TEXT,
+    role TEXT CHECK(role IN ('admin', 'teacher')),
+    subject TEXT,
+    createdAt DATETIME DEFAULT CURRENT_TIMESTAMP
+  );
+
+  CREATE TABLE IF NOT EXISTS schedules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    date TEXT,
+    startTime TEXT,
+    endTime TEXT,
+    subject TEXT,
+    room TEXT,
+    teacherId TEXT,
+    teacherName TEXT,
+    classGroup TEXT,
+    status TEXT CHECK(status IN ('pending', 'confirmed', 'absent', 'vaga')) DEFAULT 'pending',
+    updatedAt DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (teacherId) REFERENCES users(uid)
+  );
+
+  CREATE TABLE IF NOT EXISTS labs (
+    id TEXT PRIMARY KEY,
+    name TEXT
+  );
+
+  CREATE TABLE IF NOT EXISTS lab_bookings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    labId TEXT,
+    teacherId TEXT,
+    teacherName TEXT,
+    date TEXT,
+    startTime TEXT,
+    endTime TEXT,
+    FOREIGN KEY (labId) REFERENCES labs(id),
+    FOREIGN KEY (teacherId) REFERENCES users(uid)
+  );
+
+  CREATE TABLE IF NOT EXISTS certificates (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    teacherId TEXT,
+    teacherName TEXT,
+    date TEXT,
+    reason TEXT,
+    status TEXT DEFAULT 'pending',
+    createdAt DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (teacherId) REFERENCES users(uid)
+  );
+`);
+
+// Initial Data
+db.prepare("INSERT OR IGNORE INTO labs (id, name) VALUES ('info', 'Laboratório de Informática'), ('chem', 'Laboratório de Química')").run();
+
+// Insert initial admin if not exists
+const insertAdmin = db.prepare('INSERT OR IGNORE INTO users (uid, email, displayName, role) VALUES (?, ?, ?, ?)');
+insertAdmin.run('admin-1', 'victor.percio.oliveira@escola.pr.gov.br', 'Victor Oliveira', 'admin');
+
+async function startServer() {
+  const app = express();
+  const PORT = 3000;
+
+  app.use(express.json());
+
+  // --- API ROUTES ---
+
+  // Simple Auth (In a real app, use sessions/JWT)
+  app.post('/api/auth/login', (req, res) => {
+    const { email } = req.body;
+    const user = db.prepare('SELECT * FROM users WHERE email = ?').get(email);
+    
+    if (user) {
+      res.json(user);
+    } else {
+      // Auto-register as teacher for demo purposes
+      const uid = 'u-' + Math.random().toString(36).substr(2, 9);
+      const newUser = { uid, email, displayName: email.split('@')[0], role: 'teacher' };
+      db.prepare('INSERT INTO users (uid, email, displayName, role) VALUES (?, ?, ?, ?)').run(uid, email, newUser.displayName, newUser.role);
+      res.json(newUser);
+    }
+  });
+
+  // Get Schedules
+  app.get('/api/schedules', (req, res) => {
+    const { teacherId } = req.query;
+    let query = 'SELECT * FROM schedules';
+    let params: any[] = [];
+
+    if (teacherId) {
+      query += ' WHERE teacherId = ?';
+      params.push(teacherId);
+    }
+    
+    query += ' ORDER BY date DESC, startTime ASC';
+    const schedules = db.prepare(query).all(...params);
+    res.json(schedules);
+  });
+
+  // Create Schedule
+  app.post('/api/schedules', (req, res) => {
+    const { date, startTime, endTime, subject, room, teacherId, teacherName } = req.body;
+    const info = db.prepare(`
+      INSERT INTO schedules (date, startTime, endTime, subject, room, teacherId, teacherName, status)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')
+    `).run(date, startTime, endTime, subject, room, teacherId, teacherName);
+    
+    res.json({ id: info.lastInsertRowid, status: 'success' });
+  });
+
+  // Update Status
+  app.patch('/api/schedules/:id', (req, res) => {
+    const { id } = req.params;
+    const { status } = req.body;
+    db.prepare('UPDATE schedules SET status = ?, updatedAt = CURRENT_TIMESTAMP WHERE id = ?').run(status, id);
+    res.json({ status: 'success' });
+  });
+
+  // Delete Schedule
+  app.delete('/api/schedules/:id', (req, res) => {
+    const { id } = req.params;
+    db.prepare('DELETE FROM schedules WHERE id = ?').run(id);
+    res.json({ status: 'success' });
+  });
+
+  // Get Stats
+  app.get('/api/stats', (req, res) => {
+    const stats = db.prepare(`
+      SELECT 
+        COUNT(*) as total,
+        SUM(case when status = 'confirmed' then 1 else 0 end) as confirmed,
+        SUM(case when status = 'absent' then 1 else 0 end) as absent,
+        SUM(case when status = 'pending' then 1 else 0 end) as pending
+      FROM schedules
+    `).get();
+    res.json(stats);
+  });
+
+  // Get Teachers
+  app.get('/api/teachers', (req, res) => {
+    const teachers = db.prepare("SELECT * FROM users WHERE role = 'teacher'").all();
+    res.json(teachers);
+  });
+
+  // --- LAB BOOKINGS ---
+  app.get('/api/labs/bookings', (req, res) => {
+    const bookings = db.prepare('SELECT * FROM lab_bookings ORDER BY date DESC, startTime ASC').all();
+    res.json(bookings);
+  });
+
+  app.post('/api/labs/bookings', (req, res) => {
+    const { labId, teacherId, teacherName, date, startTime, endTime } = req.body;
+    db.prepare(`
+      INSERT INTO lab_bookings (labId, teacherId, teacherName, date, startTime, endTime)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(labId, teacherId, teacherName, date, startTime, endTime);
+    res.json({ status: 'success' });
+  });
+
+  // --- CERTIFICATES ---
+  app.get('/api/certificates', (req, res) => {
+    const certs = db.prepare('SELECT * FROM certificates ORDER BY createdAt DESC').all();
+    res.json(certs);
+  });
+
+  app.post('/api/certificates', (req, res) => {
+    const { teacherId, teacherName, date, reason } = req.body;
+    db.prepare(`
+      INSERT INTO certificates (teacherId, teacherName, date, reason)
+      VALUES (?, ?, ?, ?)
+    `).run(teacherId, teacherName, date, reason);
+    res.json({ status: 'success' });
+  });
+
+  app.patch('/api/certificates/:id/approve', (req, res) => {
+    const { id } = req.params;
+    const cert = db.prepare('SELECT * FROM certificates WHERE id = ?').get(id) as { teacherId: string, date: string } | undefined;
+    
+    if (cert) {
+      // 1. Approve certificate
+      db.prepare("UPDATE certificates SET status = 'approved' WHERE id = ?").run(id);
+      
+      // 2. Automatically mark schedules as "vaga" (vacant) for that teacher on that date
+      db.prepare("UPDATE schedules SET status = 'vaga' WHERE teacherId = ? AND date = ?").run(cert.teacherId, cert.date);
+      
+      res.json({ status: 'success' });
+    } else {
+      res.status(404).json({ error: 'Not found' });
+    }
+  });
+
+  // --- VITE MIDDLEWARE ---
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    app.use(express.static(path.join(__dirname, 'dist')));
+    app.get('*', (req, res) => {
+      res.sendFile(path.join(__dirname, 'dist/index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Server running at http://localhost:${PORT}`);
+  });
+}
+
+startServer();
