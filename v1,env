@@ -1,0 +1,6 @@
+# Supabase - backend (server.ts). NUNCA commitar as chaves reais nem subir pro Git.
+SUPABASE_URL="https://SEU_PROJETO.supabase.co"
+SUPABASE_SECRET_KEY="sb_secret_..."
+
+# GEMINI_API_KEY: opcional, só necessário se você usar as funcionalidades de IA do projeto.
+GEMINI_API_KEY="MY_GEMINI_API_KEY"
